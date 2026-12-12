@@ -5,7 +5,9 @@
 ### CLI & Shell
 - Interactive Unix `devc shell` sessions now use the shared host-side PTY relay, bringing live `SIGWINCH` terminal resize, container-to-host browser URL forwarding, and on-demand OAuth callback port forwarding to the CLI (matching the TUI)
 - CLI `devc shell` now honors global `defaults.user` (overriding container `remote_user`, matching TUI behavior) and `defaults.shell` with `/bin/sh` fallback resolved in a single container `exec` call
-- Propagate non-zero exit codes consistently when a CLI shell session is terminated by a signal
+- Propagate non-zero exit codes consistently when a CLI shell session is terminated by a signal, and preserve exact terminal settings on normal exit (only running `stty sane` on relay error/panic)
+- Route CLI `tracing` logs to `stderr` instead of `stdout` so piped `devc shell` / `devc exec` commands produce clean `stdout`
+- Use POSIX `/bin/sh` with an interruptible `SIGTERM` trap for the default `overrideCommand` keep-alive so minimal/Alpine images start without `/bin/bash` and `devc stop`/`down`/`rebuild` exit immediately (~0.1s instead of Docker's 10s SIGKILL timeout)
 
 ### Reliability & Architecture
 - Replace `create_new` lock files with crash-safe OS advisory file locks (`flock` / `LockFileEx`) for `config.toml` and `containers.json` so crashed or `SIGKILL`ed processes can never wedge future saves

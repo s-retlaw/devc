@@ -428,14 +428,17 @@ impl Container {
                 .unwrap_or_else(|| default_workspace_folder(&self.workspace_path)),
         );
 
-        // Determine CMD: if overrideCommand is false, use image default (None)
+        // Determine CMD: if overrideCommand is false, use image default (None).
+        // Use POSIX /bin/sh (not defaults.shell, which may be /bin/bash and absent
+        // on Alpine/minimal images) with an interruptible sleep loop so PID 1 handles
+        // SIGTERM immediately (~0.1s `docker stop` instead of waiting 10s for SIGKILL).
         let cmd = if self.devcontainer.override_command == Some(false) {
             None
         } else {
             Some(vec![
-                self.global_config.defaults.shell.clone(),
+                "/bin/sh".to_string(),
                 "-c".to_string(),
-                "sleep infinity".to_string(),
+                "trap \"exit 0\" TERM; while sleep 1000 & wait $!; do :; done".to_string(),
             ])
         };
 
@@ -1146,6 +1149,37 @@ mod tests {
         assert!(
             create.cmd.is_none(),
             "overrideCommand=false should yield cmd=None"
+        );
+    }
+
+    #[test]
+    fn test_override_command_default_uses_posix_sh() {
+        let config = DevContainerConfig {
+            image: Some("alpine:latest".to_string()),
+            ..Default::default()
+        };
+
+        let mut global = GlobalConfig::default();
+        global.defaults.shell = "/bin/bash".to_string();
+
+        let container = Container {
+            name: "alpine-test".to_string(),
+            workspace_path: PathBuf::from("/tmp/alpine-test"),
+            devcontainer: config,
+            config_path: PathBuf::from("/tmp/alpine-test/.devcontainer/devcontainer.json"),
+            global_config: global,
+            devcontainer_id: "alpine-test".to_string(),
+        };
+
+        let create = container.create_config("alpine:latest");
+        assert_eq!(
+            create.cmd,
+            Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "trap \"exit 0\" TERM; while sleep 1000 & wait $!; do :; done".to_string(),
+            ]),
+            "default overrideCommand should use POSIX /bin/sh with a SIGTERM trap so minimal/Alpine images start without bash and stop cleanly"
         );
     }
 

@@ -16,6 +16,45 @@ pub use host::{
 pub use inject::{inspect_agents, setup_agents, setup_agents_with_selection};
 pub use presets::{preset_for, AgentKind, AgentPreset};
 
+#[cfg(test)]
+pub(super) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(super) struct ScopedHomeEnv {
+    old_home: Option<String>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScopedHomeEnv {
+    pub(super) fn set(new_home: impl AsRef<std::ffi::OsStr>) -> Self {
+        let guard = HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old_home = std::env::var("HOME").ok();
+        // SAFETY: serialized across all HOME-mutating agent tests via HOME_ENV_LOCK;
+        // restored in Drop while `_guard` is still held.
+        unsafe { std::env::set_var("HOME", new_home) };
+        Self {
+            old_home,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedHomeEnv {
+    fn drop(&mut self) {
+        if let Some(ref old) = self.old_home {
+            // SAFETY: `_guard` is dropped after `Drop::drop` finishes.
+            unsafe { std::env::set_var("HOME", old) };
+        } else {
+            // SAFETY: `_guard` is dropped after `Drop::drop` finishes.
+            unsafe { std::env::remove_var("HOME") };
+        }
+    }
+}
+
 /// Effective config for an enabled agent after applying preset defaults + user overrides.
 #[derive(Debug, Clone)]
 pub struct EffectiveAgentConfig {

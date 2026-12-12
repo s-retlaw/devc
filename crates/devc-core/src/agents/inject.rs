@@ -755,11 +755,9 @@ pub async fn setup_agents(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::ScopedHomeEnv;
     use crate::test_support::{MockCall, MockProvider};
     use devc_provider::ProviderType;
-    use std::sync::Mutex;
-
-    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[tokio::test]
     async fn test_setup_agents_install_if_missing() {
@@ -864,9 +862,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // HOME_ENV_LOCK serializes test access to global HOME env var
+    #[allow(clippy::await_holding_lock)] // ScopedHomeEnv serializes test access to global HOME env var
     async fn test_setup_agents_claude_copies_primary_and_extra_paths() {
-        let _guard = HOME_ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let claude_dir = home.join(".claude");
@@ -875,9 +872,7 @@ mod tests {
         std::fs::write(claude_dir.join("settings.json"), "{}").unwrap();
         std::fs::write(home.join(".claude.json"), "{}").unwrap();
 
-        let old_home = std::env::var("HOME").ok();
-        // SAFETY: test-local environment setup for path expansion; restored below.
-        unsafe { std::env::set_var("HOME", home.display().to_string()) };
+        let _home_guard = ScopedHomeEnv::set(&home);
 
         let mut cfg = GlobalConfig::default();
         cfg.agents.claude.enabled = Some(true);
@@ -904,14 +899,7 @@ mod tests {
         mock.exec_responses.lock().unwrap().push((0, String::new())); // command -v ok
 
         let results = setup_agents(&mock, &ContainerId::new("cid"), &cfg, Some("root")).await;
-
-        if let Some(old) = old_home {
-            // SAFETY: restore HOME after test.
-            unsafe { std::env::set_var("HOME", old) };
-        } else {
-            // SAFETY: restore HOME to unset state after test.
-            unsafe { std::env::remove_var("HOME") };
-        }
+        drop(_home_guard);
 
         assert_eq!(results.len(), 1);
         assert!(results[0].copied);
@@ -1045,9 +1033,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // HOME_ENV_LOCK serializes test access to global HOME env var
+    #[allow(clippy::await_holding_lock)] // ScopedHomeEnv serializes test access to global HOME env var
     async fn test_setup_agents_cursor_materializes_config_auth_json() {
-        let _guard = HOME_ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let cursor_host = home.join(".cursor");
@@ -1061,9 +1048,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_home = std::env::var("HOME").ok();
-        // SAFETY: test-local HOME override for token resolution, restored below.
-        unsafe { std::env::set_var("HOME", home.display().to_string()) };
+        let _home_guard = ScopedHomeEnv::set(&home);
 
         let mut cfg = GlobalConfig::default();
         cfg.agents.cursor.enabled = Some(true);
@@ -1091,13 +1076,7 @@ mod tests {
         mock.exec_responses.lock().unwrap().push((0, String::new())); // binary probe succeeds
 
         let results = setup_agents(&mock, &ContainerId::new("cid"), &cfg, Some("root")).await;
-        if let Some(old) = old_home {
-            // SAFETY: restore HOME after test.
-            unsafe { std::env::set_var("HOME", old) };
-        } else {
-            // SAFETY: restore HOME to unset state after test.
-            unsafe { std::env::remove_var("HOME") };
-        }
+        drop(_home_guard);
 
         assert_eq!(results.len(), 1);
         assert!(results[0].copied);
@@ -1128,9 +1107,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // HOME_ENV_LOCK serializes test access to global HOME env var
+    #[allow(clippy::await_holding_lock)] // ScopedHomeEnv serializes test access to global HOME env var
     async fn test_claude_sync_rewrites_home_paths() {
-        let _guard = HOME_ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
 
         // Create host .claude dir and .claude.json
@@ -1149,9 +1127,7 @@ mod tests {
         cfg.agents.claude.container_config_path = Some("/tmp/.claude".to_string());
 
         // Override HOME to a known value that differs from the container home
-        let old_home = std::env::var("HOME").ok();
-        // SAFETY: test-local HOME override; restored before test exits.
-        unsafe { std::env::set_var("HOME", "/home/testhost") };
+        let _home_guard = ScopedHomeEnv::set("/home/testhost");
 
         let mock = MockProvider::new(ProviderType::Docker);
         mock.exec_responses
@@ -1178,15 +1154,7 @@ mod tests {
         mock.exec_responses.lock().unwrap().push((0, String::new()));
 
         let results = setup_agents(&mock, &ContainerId::new("cid"), &cfg, Some("vscode")).await;
-
-        // Restore HOME
-        if let Some(old) = old_home {
-            // SAFETY: restore HOME after test.
-            unsafe { std::env::set_var("HOME", old) };
-        } else {
-            // SAFETY: restore HOME to unset state after test.
-            unsafe { std::env::remove_var("HOME") };
-        }
+        drop(_home_guard);
 
         assert_eq!(results.len(), 1);
         assert!(results[0].validated);

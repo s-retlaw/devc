@@ -193,10 +193,7 @@ pub fn doctor_enabled_agents(global_config: &GlobalConfig) -> Vec<AgentSyncResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::AgentKind;
-    use std::sync::Mutex;
-
-    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::agents::{AgentKind, ScopedHomeEnv, HOME_ENV_LOCK};
 
     #[test]
     fn test_resolve_container_path_with_home_marker() {
@@ -237,6 +234,9 @@ mod tests {
 
     #[test]
     fn test_host_agent_availability_config_missing() {
+        let _guard = HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut config = GlobalConfig::default();
         config.agents.codex.enabled = Some(true);
         config.agents.codex.host_config_path = Some("/tmp/devc-missing-host-config".to_string());
@@ -256,7 +256,6 @@ mod tests {
 
     #[test]
     fn test_cursor_host_availability_uses_resolved_tokens() {
-        let _guard = HOME_ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let cursor_cfg_dir = home.join(".config/cursor");
@@ -266,9 +265,7 @@ mod tests {
             r#"{"accessToken":"a-token","refreshToken":"r-token"}"#,
         )
         .unwrap();
-        let old_home = std::env::var("HOME").ok();
-        // SAFETY: test-local HOME override; restored before test exits.
-        unsafe { std::env::set_var("HOME", home.display().to_string()) };
+        let _home_guard = ScopedHomeEnv::set(&home);
 
         let cfg = EffectiveAgentConfig {
             kind: AgentKind::Cursor,
@@ -283,13 +280,6 @@ mod tests {
         };
 
         let (available, reason) = host_config_availability(&cfg);
-        if let Some(old) = old_home {
-            // SAFETY: restore HOME after test.
-            unsafe { std::env::set_var("HOME", old) };
-        } else {
-            // SAFETY: restore HOME to unset state after test.
-            unsafe { std::env::remove_var("HOME") };
-        }
 
         assert!(available);
         assert!(reason.is_none());

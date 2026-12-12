@@ -390,18 +390,23 @@ async fn run_pty_shell(
 
     // Run relay on a blocking thread so tokio worker threads stay free to serve
     // on-demand PortForwarder tasks and Handle::current().block_on() works safely.
-    let (reason, exit_status) = tokio::task::spawn_blocking(move || {
+    let (reason, exit_status) = match tokio::task::spawn_blocking(move || {
         let reason = pty.relay(false);
         let status = pty.wait_status();
         (reason, status)
     })
     .await
-    .context("PTY relay task panicked")?;
-
-    devc_core::shell::reset_terminal();
+    {
+        Ok(res) => res,
+        Err(e) => {
+            devc_core::shell::reset_terminal();
+            return Err(anyhow!("PTY relay task panicked: {}", e));
+        }
+    };
 
     match reason {
         devc_core::shell::ShellExitReason::Exited | devc_core::shell::ShellExitReason::Detached => {
+            // RawModeGuard already restored the exact original Termios on normal exit.
             if let Ok(status) = exit_status {
                 if !status.success() {
                     std::process::exit(status.code().unwrap_or(1));
@@ -409,7 +414,10 @@ async fn run_pty_shell(
             }
             Ok(())
         }
-        devc_core::shell::ShellExitReason::Error(e) => Err(anyhow!("Shell relay I/O error: {}", e)),
+        devc_core::shell::ShellExitReason::Error(e) => {
+            devc_core::shell::reset_terminal();
+            Err(anyhow!("Shell relay I/O error: {}", e))
+        }
     }
 }
 
