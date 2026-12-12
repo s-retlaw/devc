@@ -143,6 +143,10 @@ pub struct ShellPrepared {
     pub prefix: Vec<String>,
     pub exec_env: devc_core::ExecEnv,
     pub extra_env: std::collections::HashMap<String, String>,
+    pub browser_queue_path: Option<String>,
+    pub auto_forward_enabled: bool,
+    pub preferred_shell: String,
+    pub default_user: Option<String>,
 }
 
 /// Everything the `shell` command does up to (but not including) actually attaching:
@@ -182,7 +186,18 @@ pub async fn shell_prepare(manager: &ContainerManager, container: &str) -> Resul
         .await
         .map_err(|e| anyhow!("{}", e))?;
     print_credential_status(&exec_env);
-    let extra_env = build_shell_extra_env(&exec_env);
+    let mut extra_env = build_shell_extra_env(&exec_env);
+    let parsed = Container::from_config(&state.config_path).ok();
+    let global_config = manager.global_config();
+    let browser_queue_path = devc_core::browser_forward::configure_browser_forwarding_env(
+        &state,
+        parsed.as_ref(),
+        global_config,
+        &mut extra_env,
+    );
+    let auto_forward_enabled = global_config.defaults.auto_forward_ports != Some(false);
+    let preferred_shell = global_config.defaults.shell.clone();
+    let default_user = global_config.defaults.user.clone();
 
     // Log-not-fail: a failing postAttach shouldn't block the user's shell.
     let state_id = state.id.clone();
@@ -202,21 +217,17 @@ pub async fn shell_prepare(manager: &ContainerManager, container: &str) -> Resul
         prefix,
         exec_env,
         extra_env,
+        browser_queue_path,
+        auto_forward_enabled,
+        preferred_shell,
+        default_user,
     })
 }
 
 /// Open a shell in a container, optionally running a command
 pub async fn shell(manager: &ContainerManager, container: &str, cmd: Vec<String>) -> Result<()> {
     let prepared = shell_prepare(manager, container).await?;
-    ssh_to_container(
-        &prepared.state,
-        &prepared.exec_env.container_id,
-        &cmd,
-        &prepared.program,
-        &prepared.prefix,
-        &prepared.extra_env,
-    )
-    .await
+    ssh_to_container(&prepared, &cmd).await
 }
 
 /// Print a one-line credential forwarding status
@@ -262,15 +273,15 @@ fn build_shell_extra_env(
     env
 }
 
-/// Connect to container, preferring SSH over stdio when available
-async fn ssh_to_container(
-    state: &ContainerState,
-    container_id: &str,
-    cmd: &[String],
-    program: &str,
-    prefix: &[String],
-    extra_env: &std::collections::HashMap<String, String>,
-) -> Result<()> {
+/// Connect to container, preferring SSH over stdio when explicitly enabled,
+/// otherwise using the shared host-side PTY relay on interactive Unix terminals.
+async fn ssh_to_container(prepared: &ShellPrepared, cmd: &[String]) -> Result<()> {
+    let state = &prepared.state;
+    let container_id = &prepared.exec_env.container_id;
+    let program = &prepared.program;
+    let prefix = &prepared.prefix;
+    let extra_env = &prepared.extra_env;
+
     // Check if SSH is available for this container
     let ssh_available = state
         .metadata
@@ -278,13 +289,17 @@ async fn ssh_to_container(
         .map(|v| v == "true")
         .unwrap_or(false);
 
-    // Resolve effective user and workspace_folder from metadata or devcontainer.json
+    // Resolve effective user and workspace_folder: global default > metadata > devcontainer.json
     let parsed = Container::from_config(&state.config_path).ok();
-    let effective_user = state.metadata.get("remote_user").cloned().or_else(|| {
-        parsed
-            .as_ref()
-            .and_then(|c| c.devcontainer.effective_user().map(|s| s.to_string()))
-    });
+    let effective_user = prepared
+        .default_user
+        .clone()
+        .or_else(|| state.metadata.get("remote_user").cloned())
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|c| c.devcontainer.effective_user().map(|s| s.to_string()))
+        });
     let workspace_folder = state.metadata.get("workspace_folder").cloned().or_else(|| {
         parsed
             .as_ref()
@@ -310,27 +325,92 @@ async fn ssh_to_container(
             }
             Err(e) => {
                 eprintln!(
-                    "Warning: SSH connection failed ({}), falling back to exec",
+                    "Warning: SSH connection failed ({}), falling back to PTY/exec",
                     e
                 );
-                if cmd.is_empty() {
-                    eprintln!("Note: Terminal resize will not work with exec fallback");
-                }
             }
         }
     }
 
-    // Fallback to exec -it
+    // On Unix with an interactive TTY, use the shared host-side PTY relay so CLI
+    // shells get proper SIGWINCH resize handling, browser-open forwarding, and
+    // on-demand OAuth callback port forwarding (matching the TUI).
+    #[cfg(unix)]
+    if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout())
+    {
+        return run_pty_shell(prepared, cmd, effective_user, workspace_folder).await;
+    }
+
+    // Fallback to direct exec for non-TTY/piped invocations and Windows
     exec_shell_fallback(
         program,
         prefix,
         container_id,
+        &prepared.preferred_shell,
         cmd,
         effective_user.as_deref(),
         workspace_folder.as_deref(),
         extra_env,
     )
     .await
+}
+
+/// Run an interactive shell (or interactive command) through the shared host-side PTY relay.
+#[cfg(unix)]
+async fn run_pty_shell(
+    prepared: &ShellPrepared,
+    cmd: &[String],
+    user: Option<String>,
+    working_dir: Option<String>,
+) -> Result<()> {
+    let container_id = prepared.exec_env.container_id.clone();
+    let args = if cmd.is_empty() {
+        Vec::new()
+    } else {
+        vec!["-lc".to_string(), shell_words::join(cmd)]
+    };
+
+    let config = devc_core::shell::ShellConfig {
+        runtime_program: prepared.program.clone(),
+        runtime_prefix: prepared.prefix.clone(),
+        container_id,
+        shell: prepared.preferred_shell.clone(),
+        args,
+        user,
+        working_dir,
+        env: prepared.extra_env.clone(),
+        browser_queue_path: prepared.browser_queue_path.clone(),
+        auto_forward_enabled: prepared.auto_forward_enabled,
+        detach_enabled: false,
+    };
+
+    let mut pty =
+        devc_core::shell::PtyShell::spawn(&config).context("Failed to spawn PTY shell session")?;
+
+    // Run relay on a blocking thread so tokio worker threads stay free to serve
+    // on-demand PortForwarder tasks and Handle::current().block_on() works safely.
+    let (reason, exit_status) = tokio::task::spawn_blocking(move || {
+        let reason = pty.relay(false);
+        let status = pty.wait_status();
+        (reason, status)
+    })
+    .await
+    .context("PTY relay task panicked")?;
+
+    devc_core::shell::reset_terminal();
+
+    match reason {
+        devc_core::shell::ShellExitReason::Exited | devc_core::shell::ShellExitReason::Detached => {
+            if let Ok(status) = exit_status {
+                if !status.success() {
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+            }
+            Ok(())
+        }
+        devc_core::shell::ShellExitReason::Error(e) => Err(anyhow!("Shell relay I/O error: {}", e)),
+    }
 }
 
 /// Connect via SSH over stdio using dropbear in inetd mode
@@ -425,30 +505,33 @@ async fn ssh_via_dropbear(
     Ok(status)
 }
 
-/// Fallback to exec -it (doesn't support terminal resize)
+/// Fallback to direct exec (for non-TTY/piped commands and Windows)
+#[allow(clippy::too_many_arguments)]
 async fn exec_shell_fallback(
     program: &str,
     prefix: &[String],
     container_id: &str,
+    preferred_shell: &str,
     cmd: &[String],
     user: Option<&str>,
     working_dir: Option<&str>,
     extra_env: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
-    // Build the shell command: interactive shell, or `bash -lc "cmd"` for commands
-    let shell_args: Vec<String> = if cmd.is_empty() {
-        vec!["/bin/bash".to_string()]
+    // Build container-side argv in a single exec call (falling back to /bin/sh if preferred is absent)
+    let extra_args: Vec<String> = if cmd.is_empty() {
+        Vec::new()
     } else {
-        // Use bash -lc to get login shell environment (sources profile, sets PATH)
-        vec![
-            "/bin/bash".to_string(),
-            "-lc".to_string(),
-            shell_words::join(cmd),
-        ]
+        // Use login shell to get login PATH and profile.d exports
+        vec!["-lc".to_string(), shell_words::join(cmd)]
     };
+    let shell_args = devc_core::shell::shell_launch_args(preferred_shell, &extra_args);
+
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout());
 
     let mut args: Vec<String> = prefix.to_vec();
-    args.extend(["exec".to_string(), "-it".to_string()]);
+    args.push("exec".to_string());
+    args.push(if is_tty { "-it" } else { "-i" }.to_string());
     if let Some(u) = user {
         args.push("--user".to_string());
         args.push(u.to_string());

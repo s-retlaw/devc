@@ -17,8 +17,11 @@ mod dotfiles;
 mod error;
 pub mod features;
 mod manager;
+pub mod ports;
+pub mod shell;
 mod ssh;
 mod state;
+pub mod tunnel;
 
 pub use build::*;
 pub use container::*;

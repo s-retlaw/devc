@@ -4,77 +4,12 @@
 
 use crate::Result;
 use chrono::{DateTime, Utc};
+use devc_config::fs_lock::{atomic_write, with_path_lock};
 use devc_config::GlobalConfig;
 use devc_provider::{DevcontainerSource, ProviderType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-/// Write content to a file atomically using a temp-file-then-rename pattern.
-///
-/// Writes to a temporary file in the same directory, then renames it to the
-/// target path. This ensures the file is never partially written — a crash
-/// during write leaves the old file intact.
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(content)?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Acquire an exclusive process-wide lock for a state file path.
-///
-/// The lock lives in a sibling `*.lock` file and is released when the closure
-/// returns (or if the process exits).
-pub(crate) fn with_path_lock<T, F>(path: &Path, f: F) -> std::io::Result<T>
-where
-    F: FnOnce() -> std::io::Result<T>,
-{
-    let _lock = acquire_lock(path)?;
-    f()
-}
-
-fn lock_path_for(path: &Path) -> PathBuf {
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(".lock");
-    PathBuf::from(lock)
-}
-
-struct PathLockGuard {
-    lock_path: PathBuf,
-}
-
-impl Drop for PathLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
-    }
-}
-
-fn acquire_lock(path: &Path) -> std::io::Result<PathLockGuard> {
-    let lock_path = lock_path_for(path);
-    for _ in 0..200 {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(_) => {
-                return Ok(PathLockGuard { lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!("timed out waiting for lock {}", lock_path.display()),
-    ))
-}
 
 /// Merge an in-memory snapshot into latest on-disk state under a lock and save.
 ///
@@ -375,7 +310,7 @@ impl StateStore {
         }
 
         let content = serde_json::to_string_pretty(self)?;
-        atomic_write(path, content.as_bytes())?;
+        with_path_lock(path, || atomic_write(path, content.as_bytes()))?;
 
         Ok(())
     }
@@ -922,5 +857,20 @@ mod tests {
 
         let merged = merge_and_save_snapshot(&path, &snapshot, &removed).unwrap();
         assert!(merged.containers.is_empty());
+    }
+
+    #[test]
+    fn test_merge_and_save_snapshot_succeeds_with_stale_lock_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("containers.json");
+        let lock_path = devc_config::lock_path_for(&path);
+        std::fs::write(&lock_path, b"").unwrap();
+
+        let mut snapshot = StateStore::new();
+        snapshot.add(make_state("stale-lock-test", DevcContainerStatus::Running));
+
+        let merged =
+            merge_and_save_snapshot(&path, &snapshot, &std::collections::HashSet::new()).unwrap();
+        assert!(merged.find_by_name("stale-lock-test").is_some());
     }
 }

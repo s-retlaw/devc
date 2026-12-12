@@ -371,3 +371,44 @@ async fn test_shell_runs_post_attach_after_start() {
         *recorded
     );
 }
+
+#[tokio::test]
+async fn test_shell_prepare_populates_browser_forwarding_and_shell_defaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_devcontainer_with_post_attach(tmp.path());
+
+    let cs = make_container(
+        "myapp",
+        DevcContainerStatus::Running,
+        Some("cid123"),
+        tmp.path(),
+    );
+    let name = cs.name.clone();
+    let store = store_with(vec![cs]);
+
+    let mock = MockProvider::new(ProviderType::Docker);
+    let manager = test_manager_minimal(mock, store);
+
+    let prepared = commands::shell_prepare(&manager, &name)
+        .await
+        .expect("shell_prepare");
+
+    assert_eq!(
+        prepared.extra_env.get("BROWSER").map(String::as_str),
+        Some("/usr/local/bin/xdg-open")
+    );
+    assert!(
+        prepared.extra_env.contains_key("DEVC_BROWSER_QUEUE"),
+        "Expected DEVC_BROWSER_QUEUE to be set in extra_env"
+    );
+    assert!(
+        prepared
+            .browser_queue_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with(".devc-browser-queue")),
+        "Expected browser_queue_path to end with .devc-browser-queue, got {:?}",
+        prepared.browser_queue_path
+    );
+    assert!(prepared.auto_forward_enabled);
+    assert_eq!(prepared.preferred_shell, "/bin/bash");
+}

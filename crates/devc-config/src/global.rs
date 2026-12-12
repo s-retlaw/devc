@@ -2,14 +2,13 @@
 //!
 //! Located at `~/.config/devc/config.toml`
 
+use crate::fs_lock::{atomic_write, lock_path_for};
 use crate::{ConfigError, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// Global devc configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -359,63 +358,14 @@ impl GlobalConfig {
     }
 }
 
-fn lock_path_for(path: &Path) -> PathBuf {
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(".lock");
-    PathBuf::from(lock)
-}
-
 fn with_path_lock<T, F>(path: &Path, f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
 {
-    let _lock = acquire_lock(path).map_err(|e| ConfigError::WriteError {
+    crate::fs_lock::with_path_lock(path, || Ok(f())).map_err(|e| ConfigError::WriteError {
         path: lock_path_for(path),
         source: e,
-    })?;
-    f()
-}
-
-fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(content)?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-struct PathLockGuard {
-    lock_path: PathBuf,
-}
-
-impl Drop for PathLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
-    }
-}
-
-fn acquire_lock(path: &Path) -> std::io::Result<PathLockGuard> {
-    let lock_path = lock_path_for(path);
-    for _ in 0..200 {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(_) => {
-                return Ok(PathLockGuard { lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!("timed out waiting for lock {}", lock_path.display()),
-    ))
+    })?
 }
 
 #[cfg(test)]
@@ -554,5 +504,20 @@ env_forward = ["OPENAI_API_KEY"]
 
         let loaded = GlobalConfig::load_from(&path).unwrap();
         assert_eq!(loaded.defaults.provider, "docker");
+    }
+
+    #[test]
+    fn test_save_to_succeeds_with_stale_lock_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let lock_path = lock_path_for(&path);
+        std::fs::write(&lock_path, b"").unwrap();
+
+        let mut config = GlobalConfig::default();
+        config.defaults.provider = "podman".to_string();
+        config.save_to(&path).unwrap();
+
+        let loaded = GlobalConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.defaults.provider, "podman");
     }
 }

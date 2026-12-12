@@ -26,6 +26,9 @@ tar = { workspace = true }
 flate2 = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
 [dev-dependencies]
 devc-core = { path = ".", features = ["test-support"] }
 

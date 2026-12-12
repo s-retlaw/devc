@@ -21,6 +21,50 @@ pub const OSC_TERMINATOR: u8 = 0x07;
 /// Name of the browser queue file placed in the workspace root
 pub const BROWSER_QUEUE_FILENAME: &str = ".devc-browser-queue";
 
+/// Configure `BROWSER` and `DEVC_BROWSER_QUEUE` in `env` when URL forwarding is enabled,
+/// returning the host-side path to the browser queue file.
+///
+/// Shared by both TUI and CLI shell entry paths so workspace path resolution stays consistent.
+pub fn configure_browser_forwarding_env(
+    state: &crate::ContainerState,
+    parsed: Option<&crate::Container>,
+    global_config: &devc_config::GlobalConfig,
+    env: &mut HashMap<String, String>,
+) -> Option<String> {
+    if global_config.defaults.url_forwarding == Some(false) {
+        return None;
+    }
+
+    env.insert("BROWSER".to_string(), "/usr/local/bin/xdg-open".to_string());
+
+    let container_workspace = state
+        .metadata
+        .get("workspace_folder")
+        .cloned()
+        .or_else(|| parsed.and_then(|c| c.devcontainer.workspace_folder.clone()))
+        .or_else(|| {
+            state
+                .workspace_path
+                .file_name()
+                .map(|name| format!("/workspaces/{}", name.to_string_lossy()))
+        });
+
+    if let Some(ref ws) = container_workspace {
+        env.insert(
+            "DEVC_BROWSER_QUEUE".to_string(),
+            format!("{}/{}", ws, BROWSER_QUEUE_FILENAME),
+        );
+    }
+
+    Some(
+        state
+            .workspace_path
+            .join(BROWSER_QUEUE_FILENAME)
+            .to_string_lossy()
+            .to_string(),
+    )
+}
+
 /// Marker comment in the wrapper script for idempotency checks.
 /// Versioned so updated wrappers replace older ones.
 const MARKER: &str = "# devc-browser-forwarder-v3";
@@ -167,4 +211,82 @@ async fn exec_script(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devc_config::GlobalConfig;
+    use devc_provider::ProviderType;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_configure_browser_forwarding_env_enabled_uses_metadata_workspace() {
+        let mut state = crate::ContainerState::new(
+            "demo".to_string(),
+            ProviderType::Docker,
+            PathBuf::from("/host/demo/.devcontainer/devcontainer.json"),
+            PathBuf::from("/host/demo"),
+        );
+        state.metadata.insert(
+            "workspace_folder".to_string(),
+            "/workspaces/custom".to_string(),
+        );
+
+        let config = GlobalConfig::default();
+        let mut env = HashMap::new();
+        let queue_path = configure_browser_forwarding_env(&state, None, &config, &mut env);
+
+        assert_eq!(
+            queue_path.as_deref(),
+            Some("/host/demo/.devc-browser-queue")
+        );
+        assert_eq!(
+            env.get("BROWSER").map(String::as_str),
+            Some("/usr/local/bin/xdg-open")
+        );
+        assert_eq!(
+            env.get("DEVC_BROWSER_QUEUE").map(String::as_str),
+            Some("/workspaces/custom/.devc-browser-queue")
+        );
+    }
+
+    #[test]
+    fn test_configure_browser_forwarding_env_fallback_to_workspace_basename() {
+        let state = crate::ContainerState::new(
+            "demo".to_string(),
+            ProviderType::Docker,
+            PathBuf::from("/host/myproj/.devcontainer/devcontainer.json"),
+            PathBuf::from("/host/myproj"),
+        );
+        let config = GlobalConfig::default();
+        let mut env = HashMap::new();
+        let queue_path = configure_browser_forwarding_env(&state, None, &config, &mut env);
+
+        assert_eq!(
+            queue_path.as_deref(),
+            Some("/host/myproj/.devc-browser-queue")
+        );
+        assert_eq!(
+            env.get("DEVC_BROWSER_QUEUE").map(String::as_str),
+            Some("/workspaces/myproj/.devc-browser-queue")
+        );
+    }
+
+    #[test]
+    fn test_configure_browser_forwarding_env_disabled() {
+        let state = crate::ContainerState::new(
+            "demo".to_string(),
+            ProviderType::Docker,
+            PathBuf::from("/host/demo/.devcontainer/devcontainer.json"),
+            PathBuf::from("/host/demo"),
+        );
+        let mut config = GlobalConfig::default();
+        config.defaults.url_forwarding = Some(false);
+        let mut env = HashMap::new();
+
+        let queue_path = configure_browser_forwarding_env(&state, None, &config, &mut env);
+        assert!(queue_path.is_none());
+        assert!(env.is_empty());
+    }
 }

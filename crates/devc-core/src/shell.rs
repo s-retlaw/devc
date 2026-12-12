@@ -1,12 +1,43 @@
-//! Shell session management for TUI
+//! Shell session management with host-side PTY relay
 //!
-//! Provides persistent shell sessions inside containers using a host-side PTY relay.
-//! When the user detaches (Ctrl+\), the PTY and docker exec process stay alive,
-//! allowing reattachment with full state preserved.
+//! Provides interactive shell sessions inside containers using a host-side PTY relay
+//! with proper SIGWINCH resize propagation, browser URL forwarding (workspace queue +
+//! OSC fallback), and on-demand container port forwarding.
+//!
+//! Used by both the TUI (with `Ctrl+\` detach/reattach) and the CLI `devc shell`
+//! command (with `detach_enabled = false` so `Ctrl+\` passes through normally).
 
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
+
+/// Inline POSIX `/bin/sh` trampoline that `exec`s the preferred shell if it is
+/// executable, otherwise falls back to `/bin/sh`, forwarding all arguments.
+const SHELL_LAUNCH_TRAMPOLINE: &str =
+    r#"p="$1"; shift; [ -x "$p" ] && exec "$p" "$@"; exec /bin/sh "$@""#;
+
+/// Build container-side argv to launch `preferred` if executable, falling back
+/// to `/bin/sh` — in a single `docker`/`podman exec` without a separate probe.
+///
+/// Uses `exec` so the wrapper `/bin/sh` is replaced in-place, preserving the
+/// process tree, signals, exit code, and PTY ownership.
+pub fn shell_launch_args(preferred: &str, args: &[String]) -> Vec<String> {
+    if preferred.is_empty() || preferred == "/bin/sh" {
+        let mut cmd = Vec::with_capacity(1 + args.len());
+        cmd.push("/bin/sh".to_string());
+        cmd.extend(args.iter().cloned());
+        return cmd;
+    }
+
+    let mut cmd = Vec::with_capacity(5 + args.len());
+    cmd.push("/bin/sh".to_string());
+    cmd.push("-c".to_string());
+    cmd.push(SHELL_LAUNCH_TRAMPOLINE.to_string());
+    cmd.push("devc-shell".to_string());
+    cmd.push(preferred.to_string());
+    cmd.extend(args.iter().cloned());
+    cmd
+}
 
 /// OSC escape sequence scanner for URL open requests from the container.
 ///
@@ -147,14 +178,18 @@ pub struct ShellConfig {
     pub runtime_prefix: Vec<String>,
     pub container_id: String,
     pub shell: String,
+    /// Optional arguments passed after `shell` (e.g. `["-lc", "gh auth login"]`)
+    pub args: Vec<String>,
     pub user: Option<String>,
     pub working_dir: Option<String>,
-    /// Extra environment variables to inject (e.g. GH_TOKEN)
+    /// Extra environment variables to inject (e.g. GH_TOKEN, BROWSER, DEVC_BROWSER_QUEUE)
     pub env: std::collections::HashMap<String, String>,
     /// Host-side path to the browser URL queue file
     pub browser_queue_path: Option<String>,
     /// Whether auto-forwarding is enabled (global setting)
     pub auto_forward_enabled: bool,
+    /// Whether `Ctrl+\` detaches from the relay loop (true in TUI, false in CLI)
+    pub detach_enabled: bool,
 }
 
 /// Why the relay loop stopped
@@ -173,14 +208,60 @@ pub enum ShellExitReason {
 mod pty {
     use super::*;
     use std::io::Read as _;
-    use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
     use nix::libc;
     use nix::poll::{PollFd, PollFlags, PollTimeout};
     use nix::pty::openpty;
     use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet};
+    use nix::sys::termios::{self, SetArg, Termios};
 
     const CTRL_BACKSLASH: u8 = 0x1c;
+
+    /// Query `(cols, rows)` of a TTY file descriptor via `TIOCGWINSZ`.
+    pub(super) fn terminal_size_for_fd(fd: RawFd) -> io::Result<(u16, u16)> {
+        let mut ws = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let res = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        if res == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            Ok((ws.ws_col, ws.ws_row))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Query current host terminal `(cols, rows)`, trying stdout then stdin.
+    fn terminal_size() -> io::Result<(u16, u16)> {
+        terminal_size_for_fd(io::stdout().as_raw_fd())
+            .or_else(|_| terminal_size_for_fd(io::stdin().as_raw_fd()))
+    }
+
+    /// RAII guard that puts a TTY fd into raw mode and restores the exact
+    /// original `Termios` settings when dropped.
+    pub(super) struct RawModeGuard<'a> {
+        fd: BorrowedFd<'a>,
+        original: Termios,
+    }
+
+    impl<'a> RawModeGuard<'a> {
+        pub(super) fn enter(fd: BorrowedFd<'a>) -> io::Result<Self> {
+            let original = termios::tcgetattr(fd).map_err(io::Error::other)?;
+            let mut raw = original.clone();
+            termios::cfmakeraw(&mut raw);
+            termios::tcsetattr(fd, SetArg::TCSANOW, &raw).map_err(io::Error::other)?;
+            Ok(Self { fd, original })
+        }
+    }
+
+    impl Drop for RawModeGuard<'_> {
+        fn drop(&mut self) {
+            let _ = termios::tcsetattr(self.fd, SetArg::TCSANOW, &self.original);
+        }
+    }
 
     /// A persistent shell session backed by a host-side PTY
     pub struct PtyShell {
@@ -195,6 +276,7 @@ mod pty {
         runtime_prefix: Vec<String>,
         container_id: String,
         auto_forward_enabled: bool,
+        detach_enabled: bool,
         /// Forwarders spawned on-demand for browser URL requests, kept alive for the shell's lifetime
         on_demand_forwarders: Vec<crate::tunnel::PortForwarder>,
         /// Ports we've already attempted to forward on-demand, to avoid retrying on repeat URLs
@@ -213,7 +295,7 @@ mod pty {
         /// Spawn a new shell session connected to a host-side PTY
         pub fn spawn(config: &ShellConfig) -> io::Result<Self> {
             // Get current terminal size
-            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            let (cols, rows) = terminal_size().unwrap_or((80, 24));
             let winsize = nix::pty::Winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -228,7 +310,7 @@ mod pty {
             let slave_fd = pty.slave;
 
             // Build the exec command using pre-resolved runtime args
-            // No --detach-keys: we intercept Ctrl+\ in the relay loop ourselves
+            // No --detach-keys: we intercept Ctrl+\ in the relay loop when detach_enabled is true
             let mut cmd = Command::new(&config.runtime_program);
             cmd.args(&config.runtime_prefix);
             cmd.args(["exec", "-it"]);
@@ -245,7 +327,7 @@ mod pty {
             }
 
             cmd.arg(&config.container_id);
-            cmd.arg(&config.shell);
+            cmd.args(shell_launch_args(&config.shell, &config.args));
 
             // Connect child stdin/stdout/stderr to the slave PTY fd.
             // Each Stdio::from_raw_fd takes ownership and will close the fd, so we must
@@ -272,6 +354,7 @@ mod pty {
                 runtime_prefix: config.runtime_prefix.clone(),
                 container_id: config.container_id.clone(),
                 auto_forward_enabled: config.auto_forward_enabled,
+                detach_enabled: config.detach_enabled,
                 on_demand_forwarders: Vec::new(),
                 attempted_on_demand_ports: std::collections::HashSet::new(),
             })
@@ -305,7 +388,7 @@ mod pty {
         }
 
         /// Run the relay loop between the real terminal and the PTY master.
-        /// Blocks until detach (Ctrl+\), shell exit, or error.
+        /// Blocks until detach (`Ctrl+\` when `detach_enabled`), shell exit, or error.
         /// If `force_redraw` is true, injects Ctrl+L through the PTY data channel
         /// so that TUI apps (e.g. nvim) redraw after a reattach.
         pub fn relay(&mut self, force_redraw: bool) -> ShellExitReason {
@@ -318,10 +401,19 @@ mod pty {
             );
             let old_sigwinch = unsafe { sigaction(nix::sys::signal::Signal::SIGWINCH, &sa) };
 
-            // Put terminal in raw mode
-            if let Err(e) = crossterm::terminal::enable_raw_mode() {
-                return ShellExitReason::Error(e);
-            }
+            // Put terminal in raw mode (RAII restores exact original Termios on drop)
+            let stdin_raw = io::stdin().as_raw_fd();
+            // SAFETY: stdin fd remains valid for the duration of relay()
+            let stdin_borrowed = unsafe { BorrowedFd::borrow_raw(stdin_raw) };
+            let raw_guard = match RawModeGuard::enter(stdin_borrowed) {
+                Ok(g) => g,
+                Err(e) => {
+                    if let Ok(old) = old_sigwinch {
+                        let _ = unsafe { sigaction(nix::sys::signal::Signal::SIGWINCH, &old) };
+                    }
+                    return ShellExitReason::Error(e);
+                }
+            };
 
             // On reattach, update PTY size and inject Ctrl+L to trigger redraw
             if force_redraw {
@@ -331,8 +423,8 @@ mod pty {
 
             let result = self.relay_loop();
 
-            // Restore terminal
-            let _ = crossterm::terminal::disable_raw_mode();
+            // Explicitly restore terminal before restoring SIGWINCH handler
+            drop(raw_guard);
 
             // Restore old SIGWINCH handler
             if let Ok(old) = old_sigwinch {
@@ -424,15 +516,18 @@ mod pty {
                                 return ShellExitReason::Error(e);
                             }
                             Ok(n) => {
-                                // Scan for Ctrl+\ (0x1c)
-                                if let Some(pos) =
-                                    buf[..n].iter().position(|&b| b == CTRL_BACKSLASH)
-                                {
-                                    // Write bytes before the detach key to master
-                                    if pos > 0 {
-                                        let _ = nix::unistd::write(&self.master_fd, &buf[..pos]);
+                                if self.detach_enabled {
+                                    // Scan for Ctrl+\ (0x1c)
+                                    if let Some(pos) =
+                                        buf[..n].iter().position(|&b| b == CTRL_BACKSLASH)
+                                    {
+                                        // Write bytes before the detach key to master
+                                        if pos > 0 {
+                                            let _ =
+                                                nix::unistd::write(&self.master_fd, &buf[..pos]);
+                                        }
+                                        return ShellExitReason::Detached;
                                     }
-                                    return ShellExitReason::Detached;
                                 }
 
                                 // Forward all bytes to master
@@ -534,7 +629,7 @@ mod pty {
 
         /// Propagate current terminal size to the PTY and child process
         fn propagate_winsize(&self) {
-            if let Ok((cols, rows)) = crossterm::terminal::size() {
+            if let Ok((cols, rows)) = terminal_size() {
                 self.set_size_and_signal(cols, rows);
             }
         }
@@ -542,6 +637,12 @@ mod pty {
         /// Check if the shell process is still alive
         pub fn is_alive(&mut self) -> bool {
             matches!(self.child.try_wait(), Ok(None))
+        }
+
+        /// Wait for the child process to exit and return its full `ExitStatus`.
+        /// Call after `relay()` returns `ShellExitReason::Exited`.
+        pub fn wait_status(&mut self) -> io::Result<std::process::ExitStatus> {
+            self.child.wait()
         }
 
         /// Set the PTY size (call before relay when reattaching after a resize in the TUI)
@@ -560,9 +661,11 @@ mod pty {
 
     impl Drop for PtyShell {
         fn drop(&mut self) {
-            // Kill the child process when the PtyShell is dropped
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            // Only kill if still running (avoids redundant kill after wait_exit_code)
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
         }
     }
 
@@ -585,31 +688,38 @@ mod tests {
             runtime_prefix: vec![],
             container_id: "abc123".to_string(),
             shell: "/bin/bash".to_string(),
+            args: vec![],
             user: None,
             working_dir: None,
             env: std::collections::HashMap::new(),
             browser_queue_path: None,
             auto_forward_enabled: false,
+            detach_enabled: true,
         };
         assert_eq!(config.container_id, "abc123");
         assert_eq!(config.shell, "/bin/bash");
+        assert!(config.args.is_empty());
+        assert!(config.detach_enabled);
     }
 
     #[test]
-    fn test_shell_config_podman_with_options() {
+    fn test_shell_config_cli_command_mode() {
         let config = ShellConfig {
             runtime_program: "podman".to_string(),
             runtime_prefix: vec![],
             container_id: "def456".to_string(),
             shell: "/bin/zsh".to_string(),
-            user: Some("root".to_string()),
-            working_dir: Some("/workspace".to_string()),
+            args: vec!["-lc".to_string(), "gh auth login".to_string()],
+            user: Some("vscode".to_string()),
+            working_dir: Some("/workspaces/app".to_string()),
             env: std::collections::HashMap::new(),
-            browser_queue_path: None,
-            auto_forward_enabled: false,
+            browser_queue_path: Some("/host/app/.devc-browser-queue".to_string()),
+            auto_forward_enabled: true,
+            detach_enabled: false,
         };
-        assert_eq!(config.user, Some("root".to_string()));
-        assert_eq!(config.working_dir, Some("/workspace".to_string()));
+        assert_eq!(config.args, vec!["-lc", "gh auth login"]);
+        assert!(!config.detach_enabled);
+        assert!(config.auto_forward_enabled);
     }
 
     #[test]
@@ -619,11 +729,13 @@ mod tests {
             runtime_prefix: vec!["--host".to_string(), "podman".to_string()],
             container_id: "toolbox123".to_string(),
             shell: "/bin/bash".to_string(),
+            args: vec![],
             user: None,
             working_dir: None,
             env: std::collections::HashMap::new(),
             browser_queue_path: None,
             auto_forward_enabled: false,
+            detach_enabled: true,
         };
         assert_eq!(config.runtime_program, "flatpak-spawn");
         assert_eq!(config.runtime_prefix, vec!["--host", "podman"]);
@@ -631,7 +743,6 @@ mod tests {
 
     #[test]
     fn test_shell_exit_reason_variants() {
-        // Just verify the enum can be constructed
         let _d = ShellExitReason::Detached;
         let _e = ShellExitReason::Exited;
         let _err = ShellExitReason::Error(io::Error::other("test"));
@@ -659,7 +770,6 @@ mod tests {
     fn test_osc_scanner_split_across_reads() {
         let mut scanner = OscUrlScanner::new();
 
-        // Split in the middle of the prefix
         let (out1, urls1) = scanner.filter(b"before\x1b]dev");
         assert_eq!(out1, b"before");
         assert!(urls1.is_empty());
@@ -707,7 +817,6 @@ mod tests {
     #[test]
     fn test_osc_scanner_false_esc_passthrough() {
         let mut scanner = OscUrlScanner::new();
-        // Alternate screen sequence should pass through
         let input = b"\x1b[?1049h";
         let (output, urls) = scanner.filter(input);
         assert_eq!(output, b"\x1b[?1049h");
@@ -717,7 +826,6 @@ mod tests {
     #[test]
     fn test_osc_scanner_other_osc_passthrough() {
         let mut scanner = OscUrlScanner::new();
-        // Other OSC sequences (e.g. set title) should pass through
         let input = b"\x1b]0;my title\x07";
         let (output, urls) = scanner.filter(input);
         assert_eq!(output, b"\x1b]0;my title\x07");
@@ -729,21 +837,18 @@ mod tests {
         let mut scanner = OscUrlScanner::new();
         let mut input = Vec::new();
         input.extend_from_slice(b"\x1b]devc;open-url;");
-        // Add more than MAX_URL_LEN bytes without terminator
         input.extend(std::iter::repeat_n(b'x', OscUrlScanner::MAX_URL_LEN + 1));
         let (output, urls) = scanner.filter(&input);
         assert!(urls.is_empty());
-        assert!(!output.is_empty()); // Flushed as normal output
+        assert!(!output.is_empty());
     }
 
     #[test]
     fn test_osc_scanner_prefix_diverges() {
         let mut scanner = OscUrlScanner::new();
-        // Starts like our prefix but diverges
         let input = b"\x1b]devc;other-cmd;data\x07rest";
         let (output, urls) = scanner.filter(input);
         assert!(urls.is_empty());
-        // All bytes should pass through
         assert_eq!(output, b"\x1b]devc;other-cmd;data\x07rest");
     }
 
@@ -754,5 +859,135 @@ mod tests {
         let (output, urls) = scanner.filter(input);
         assert_eq!(output, input.as_slice());
         assert!(urls.is_empty());
+    }
+
+    #[test]
+    fn test_shell_launch_args_sh_fast_path() {
+        assert_eq!(shell_launch_args("/bin/sh", &[]), vec!["/bin/sh"]);
+        assert_eq!(
+            shell_launch_args("", &["-lc".to_string(), "echo hi".to_string()]),
+            vec!["/bin/sh", "-lc", "echo hi"]
+        );
+    }
+
+    #[test]
+    fn test_shell_launch_args_trampoline_for_preferred_shell() {
+        let args = vec!["-lc".to_string(), "echo hello world".to_string()];
+        let argv = shell_launch_args("/bin/zsh", &args);
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-c");
+        assert_eq!(argv[3], "devc-shell");
+        assert_eq!(argv[4], "/bin/zsh");
+        assert_eq!(&argv[5..], &["-lc", "echo hello world"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shell_launch_args_executes_preferred_and_falls_back_to_sh() {
+        // Nonexistent preferred shell falls back cleanly to /bin/sh and preserves args + exit code
+        let argv = shell_launch_args(
+            "/nonexistent/devc-missing-shell",
+            &["-c".to_string(), "echo fallback-ok; exit 7".to_string()],
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("trampoline execution should succeed");
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "fallback-ok");
+
+        // Existing preferred shell (/bin/sh or /bin/bash) executes directly via exec
+        let preferred = if std::path::Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let argv = shell_launch_args(preferred, &["-c".to_string(), "echo direct-ok".to_string()]);
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("trampoline execution should succeed");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "direct-ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pty_terminal_size_and_raw_mode_guard_restores_termios() {
+        use nix::pty::{openpty, Winsize};
+        use nix::sys::termios;
+        use std::os::unix::io::{AsFd, AsRawFd};
+
+        let ws = Winsize {
+            ws_row: 37,
+            ws_col: 123,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pair = openpty(Some(&ws), None).expect("openpty");
+
+        // Verify TIOCGWINSZ helper reads exact dimensions
+        let (cols, rows) =
+            pty::terminal_size_for_fd(pair.slave.as_raw_fd()).expect("terminal_size_for_fd");
+        assert_eq!((cols, rows), (123, 37));
+
+        // Verify RawModeGuard disables ECHO/ICANON and restores exact original flags on drop
+        let before = termios::tcgetattr(pair.slave.as_fd()).expect("tcgetattr before");
+        {
+            let _guard = pty::RawModeGuard::enter(pair.slave.as_fd()).expect("RawModeGuard::enter");
+            let during = termios::tcgetattr(pair.slave.as_fd()).expect("tcgetattr during");
+            assert!(
+                !during.local_flags.contains(termios::LocalFlags::ICANON),
+                "Expected ICANON cleared in raw mode"
+            );
+            assert!(
+                !during.local_flags.contains(termios::LocalFlags::ECHO),
+                "Expected ECHO cleared in raw mode"
+            );
+        }
+        let after = termios::tcgetattr(pair.slave.as_fd()).expect("tcgetattr after");
+        assert_eq!(before.local_flags, after.local_flags);
+        assert_eq!(before.input_flags, after.input_flags);
+        assert_eq!(before.output_flags, after.output_flags);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pty_wait_status_reports_signal_termination_as_unsuccessful() {
+        // Use a tiny fake-runtime script that ignores `exec -it <cid>` and runs the container argv
+        let tmp = tempfile::tempdir().unwrap();
+        let shim = tmp.path().join("fake-runtime");
+        std::fs::write(&shim, "#!/bin/sh\nshift 3\nexec \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let config = ShellConfig {
+            runtime_program: shim.to_string_lossy().to_string(),
+            runtime_prefix: vec![],
+            container_id: "cid".to_string(),
+            shell: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "kill -9 $$".to_string()],
+            user: None,
+            working_dir: None,
+            env: std::collections::HashMap::new(),
+            browser_queue_path: None,
+            auto_forward_enabled: false,
+            detach_enabled: false,
+        };
+
+        let mut pty = PtyShell::spawn(&config).expect("spawn fake-runtime pty");
+        let status = pty.wait_status().expect("wait_status");
+        assert!(
+            !status.success(),
+            "Signal-killed shell must not report success"
+        );
+        assert_eq!(
+            status.code(),
+            None,
+            "Signal-killed shell should have code() == None (so CLI exits with unwrap_or(1))"
+        );
     }
 }

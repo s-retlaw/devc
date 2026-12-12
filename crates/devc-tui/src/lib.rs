@@ -7,11 +7,11 @@ mod clipboard;
 pub mod compose_state;
 mod event;
 pub mod port_state;
-pub mod ports;
+pub use devc_core::ports;
 pub mod settings;
-pub mod shell;
+pub use devc_core::shell;
 pub mod shell_state;
-pub mod tunnel;
+pub use devc_core::tunnel;
 pub mod ui;
 pub mod widgets;
 
@@ -21,10 +21,10 @@ pub use app::{
     AgentPanelRow, App, AppResult, AsyncEvent, ConfirmAction, ContainerOpResult,
     ContainerOperation, DialogFocus, Tab, View,
 };
-pub use event::{Event, EventHandler};
 #[cfg(unix)]
-pub use shell::PtyShell;
-pub use shell::{reset_terminal, ShellConfig, ShellExitReason};
+pub use devc_core::shell::PtyShell;
+pub use devc_core::shell::{reset_terminal, ShellConfig, ShellExitReason};
+pub use event::{Event, EventHandler};
 pub use shell_state::ShellSession;
 
 use crossterm::{

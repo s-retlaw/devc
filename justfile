@@ -23,7 +23,7 @@ test-hermetic:
 
 # Run localhost/socket-sensitive local integration tests
 test-local:
-    cargo nextest run -p devc-tui -E 'test(~tunnel)'
+    cargo nextest run -p devc-core -p devc-tui -E 'test(~tunnel)'
 
 # Run runtime-dependent ignored tests (Docker/Podman/toolbox via DEVC_TEST_PROVIDER)
 test-runtime: _fix-docker-creds
@@ -71,7 +71,7 @@ test-all: _fix-docker-creds
     run_section "Hermetic Tests" \
         cargo nextest run -p devc-config -p devc-core -p devc-cli -p devc-tui -p devc-provider
     run_section "Local Integration Tests" \
-        cargo nextest run -p devc-tui -E 'test(~tunnel)'
+        cargo nextest run -p devc-core -p devc-tui -E 'test(~tunnel)'
     run_section "E2E: Docker" \
         env DEVC_TEST_PROVIDER=docker cargo nextest run --profile e2e -p devc-core -p devc-tui -p devc-provider --run-ignored ignored-only
     run_section "E2E: Podman" \
