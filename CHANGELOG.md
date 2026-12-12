@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0
 
 ### CLI & Shell
 - Interactive Unix `devc shell` sessions now use the shared host-side PTY relay, bringing live `SIGWINCH` terminal resize, container-to-host browser URL forwarding, and on-demand OAuth callback port forwarding to the CLI (matching the TUI)
