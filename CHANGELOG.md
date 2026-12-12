@@ -1,5 +1,139 @@
 # Changelog
 
+## Unreleased
+
+### CLI & Shell
+- Interactive Unix `devc shell` sessions now use the shared host-side PTY relay, bringing live `SIGWINCH` terminal resize, container-to-host browser URL forwarding, and on-demand OAuth callback port forwarding to the CLI (matching the TUI)
+- CLI `devc shell` now honors global `defaults.user` (overriding container `remote_user`, matching TUI behavior) and `defaults.shell` with `/bin/sh` fallback resolved in a single container `exec` call
+- Propagate non-zero exit codes consistently when a CLI shell session is terminated by a signal
+
+### Reliability & Architecture
+- Replace `create_new` lock files with crash-safe OS advisory file locks (`flock` / `LockFileEx`) for `config.toml` and `containers.json` so crashed or `SIGKILL`ed processes can never wedge future saves
+  - **Upgrade / downgrade note**: `config.toml.lock` and `containers.json.lock` intentionally remain on disk as 0-byte files under OS advisory locking. Older `devc` binaries (`<= 1.6.1`) treat any existing `.lock` file as held and will time out on save; if downgrading or running an older binary alongside this version, remove those `.lock` files first
+- Move shared `ports`, `tunnel`, and `shell` modules into `devc-core` (with Unix PTY terminal handling implemented directly via `nix`), remove unused `bollard` workspace dependency, and decompose `devc-tui`'s `app` module into focused submodules
+
+## 1.6.1
+
+### Port Forwarding & Browser URLs
+- Probe container listening ports at URL-open time instead of scanning URL strings, ensuring OAuth callback ports are forwarded reliably before opening the host browser
+
+## 1.6.0
+
+### Port Forwarding & Browser URLs
+- Pre-forward OAuth callback ports embedded in outgoing browser URLs before launching the host browser
+
+## 1.5.8
+
+### Fixes
+- Fix `auto_open_browser` so it only governs explicit `openBrowser` / `openBrowserOnce` port configs rather than opening browsers for unconfigured ports
+
+## 1.5.7
+
+### Lifecycle & Credentials
+- Run lifecycle commands via login shell and export `GH_TOKEN` via `/etc/profile.d`
+
+## 1.5.6
+
+### Credentials
+- Register the git credential helper at the system level so it works inside lifecycle hooks
+
+## 1.5.5
+
+### Credentials & Compose
+- Inject credentials before running lifecycle commands in `compose up`
+
+## 1.5.4
+
+### Lifecycle UX
+- Stream `postStartCommand` and `postAttachCommand` output to TUI Build logs and CLI stdout
+- Fire `postAttachCommand` when attaching via CLI `devc shell`
+
+## 1.5.3
+
+### Port Forwarding
+- Forward localhost URLs on-demand when triggered from container browser opens
+
+## 1.5.2
+
+### Settings
+- Add global `auto_forward_ports` and `auto_open_browser` settings
+
+## 1.5.1
+
+### Browser Forwarding & Releases
+- Forward browser URL open requests (`xdg-open`, `open`, `sensible-browser`) from container to host
+- Pin Rust toolchain to 1.95.0, fix Clippy 1.95 lints, and ensure cross-compilation targets are installed in the release workflow
+
+## 1.5.0
+
+### CLI
+- Add `--root` flag to `devc exec` for executing commands as root
+
+## 1.4.8
+
+### Fixes
+- Fix selection preservation across container list replacement during refresh
+
+## 1.4.7
+
+### TUI UX
+- Sort container list stably by status and name, preserving selection by container ID across refreshes
+
+## 1.4.6
+
+### Credentials
+- Forward host SSH agent socket into containers for SSH-based git authentication
+
+## 1.4.5
+
+### Agent Sync
+- Rewrite host home paths in injected Claude configuration (`.claude.json`)
+
+## 1.4.4
+
+### Credentials
+- Inject host git identity (`user.name` / `user.email`) into containers
+
+## 1.4.3
+
+### Fixes
+- Clear stale per-view state when switching between containers in the TUI
+
+## 1.4.2
+
+### Agent Sync
+- Improve agent injection diagnostics with tracing, error visibility, nvm PATH fix, and TUI sync persistence
+
+## 1.4.1
+
+### Build Output UX
+- Stream live Docker build logs to the Build Output view when pressing `l` during `Up`
+
+## 1.4.0
+
+### TUI UX
+- Extract `spawn_container_op` helper and add operation spinner for `Adopt`, `Forget`, and `Reconnect`
+
+## 1.3.9
+
+### TUI UX
+- Add arrow-key navigation to confirmation dialogs
+
+## 1.3.8
+
+### Cleanup
+- Remove demo mode
+
+## 1.3.7
+
+### Credentials
+- Inject credentials before lifecycle commands run
+
+## 1.3.6
+
+### Port Forwarding & Credentials
+- Add auto-forward-all port behavior and per-registry credential resolution
+
 ## 1.3.5
 
 ### Build Output UX

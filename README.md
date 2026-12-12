@@ -72,8 +72,8 @@ devc
 | `devc init` | Initialize a container from current directory |
 | `devc up [container_name]` | Build, create, and start a container |
 | `devc down [container_name]` | Stop and remove a container (keeps state) |
-| `devc shell [container_name]` | Open an interactive shell |
-| `devc run [container_name] <cmd>` | Run a command in a container |
+| `devc shell [container_name] [cmd...]` | Open an interactive shell (or run a command in a login shell) |
+| `devc exec [container_name] [--root] <cmd>` | Run a command directly in a container via `docker`/`podman exec` |
 | `devc build [container_name]` | Build the container image |
 | `devc start [container_name]` | Start a stopped container |
 | `devc stop [container_name]` | Stop a running container |
@@ -81,6 +81,7 @@ devc
 | `devc rebuild [container_name]` | Rebuild a container from scratch |
 | `devc adopt [container_name]` | Adopt an existing devcontainer into devc |
 | `devc resize [container_name]` | Resize container PTY |
+| `devc creds [container_name]` | Show credential forwarding diagnostics |
 | `devc agents doctor [container_name]` | Show host availability and planned agent sync/install actions |
 | `devc agents sync [container_name]` | Force agent sync/install for a running container |
 | `devc list` | List all containers |
